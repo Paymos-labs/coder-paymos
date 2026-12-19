@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  opentofu:
+    name: OpenTofu fmt, validate, and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up OpenTofu
+        uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+        with:
+          tofu_wrapper: false
+
+      - name: Check formatting
+        run: tofu fmt -check -recursive -diff
+
+      - name: Initialize, validate, and run native tests
+        working-directory: registry/paymos-labs/modules/paymos-cli
+        run: |
+          tofu init -backend=false
+          tofu validate
+          tofu test -verbose
+
+  shellcheck:
+    name: ShellCheck POSIX sh validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run ShellCheck v0.11.0
+        run: |
+          docker run --rm -v "${PWD}:/work:ro" -w /work koalaman/shellcheck:v0.11.0 \
+            --enable=all \
+            --severity=warning \
+            --format=gcc \
+            --exclude=SC2154,SC2034,SC1083,SC2193,SC2125,SC2157,SC2066,SC2076 \
+            registry/paymos-labs/modules/paymos-cli/run.sh
+
+  prettier:
+    name: Prettier formatting check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+
+      - name: Check Markdown and TypeScript formatting
+        run: |
+          bun x prettier@3.7.4 --check \
+            README.md \
+            SECURITY.md \
+            CHANGELOG.md \
+            registry/paymos-labs/README.md \
+            registry/paymos-labs/modules/paymos-cli/README.md \
+            registry/paymos-labs/modules/paymos-cli/main.test.ts
+
+  container-install:
+    name: Live installer smoke test (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:bookworm-slim
+          - alpine:3.21
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Render installer and execute twice as non-root against live v1.0.0 release
+        env:
+          TARGET_IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re
+
+          src = pathlib.Path("registry/paymos-labs/modules/paymos-cli/run.sh").read_text(encoding="utf-8")
+          values = {
+              "VERSION_RAW": "1.0.0",
+              "VERSION_TAG": "v1.0.0",
+              "INSTALL_DIR": "$HOME/.local/bin",
+              "DOWNLOAD_BASE_URL": "https://github.com/Paymos-labs/paymos-cli/releases/download",
+              "INSTALL_PAYMOS": "true",
+              "PAYMOS_BIN": "",
+              "PINNED_SHA256_LINUX_AMD64": "1884d2839e55fa5ca98319ebc7335200bb54670014ac850d32a086328f92323e",
+              "PINNED_SHA256_LINUX_ARM64": "b4f6819ef548f2664a3a5b6a626920ab4fa223be0cb3afdc5fb63a039c22594f",
+              "CONFIGURE_SHELL_PATH": "true",
+              "SYNC_NAME": "paymos-labs-paymos-cli-install",
+          }
+
+          def replace_var(match: re.Match[str]) -> str:
+              key = match.group(1)
+              if key not in values:
+                  raise KeyError("Unexpected template placeholder: $" + "{" + key + "}")
+              return values[key]
+
+          rendered = re.sub(r"(?<!\$)\$\{([A-Z0-9_]+)\}", replace_var, src)
+          remaining = re.findall(r"(?<!\$)\$\{([A-Z0-9_]+)\}", rendered)
+          assert not remaining, f"Unrendered template placeholders remain: {remaining}"
+          rendered = rendered.replace("$${", "${")
+          assert "$$" in rendered, "Expected POSIX PID $$ to be preserved in rendered script"
+
+          out = pathlib.Path("/tmp/rendered-paymos-run.sh")
+          out.write_text(rendered, encoding="utf-8", newline="\n")
+          out.chmod(0o755)
+          PY
+
+          if [ "${TARGET_IMAGE}" = "debian:bookworm-slim" ]; then
+            docker run --rm -v /tmp/rendered-paymos-run.sh:/tmp/run.sh:ro "${TARGET_IMAGE}" sh -eu -c '
+              DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null
+              useradd -m -s /bin/sh coder
+              su -s /bin/sh coder -c "/tmp/run.sh"
+              su -s /bin/sh coder -c "\"\$HOME/.local/bin/paymos\" --version && \"\$HOME/.local/bin/paymos\" --help >/dev/null"
+              RUN2_OUT="$(su -s /bin/sh coder -c "/tmp/run.sh")"
+              printf "%s\n" "$RUN2_OUT" | grep -qF "already installed from verified cache"
+              [ "$(grep -cF '\''export PATH="$HOME/.local/bin:$PATH"'\'' /home/coder/.profile)" -eq 1 ]
+            '
+          else
+            docker run --rm -v /tmp/rendered-paymos-run.sh:/tmp/run.sh:ro "${TARGET_IMAGE}" sh -eu -c '
+              apk add --no-cache ca-certificates >/dev/null
+              adduser -D -s /bin/sh coder
+              su -s /bin/sh coder -c "/tmp/run.sh"
+              su -s /bin/sh coder -c "\"\$HOME/.local/bin/paymos\" --version && \"\$HOME/.local/bin/paymos\" --help >/dev/null"
+              RUN2_OUT="$(su -s /bin/sh coder -c "/tmp/run.sh")"
+              printf "%s\n" "$RUN2_OUT" | grep -qF "already installed from verified cache"
+              [ "$(grep -cF '\''export PATH="$HOME/.local/bin:$PATH"'\'' /home/coder/.profile)" -eq 1 ]
+            '
+          fi
